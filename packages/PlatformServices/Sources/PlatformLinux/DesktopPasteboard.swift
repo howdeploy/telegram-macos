@@ -111,17 +111,23 @@ public final class DesktopPasteboard: PlatformPasteboard {
     public var canReadImage: Bool { availableType(from: DesktopClipboardFormat.images) != nil }
 
     public func availableType(from types: [PlatformPasteboardType]) -> PlatformPasteboardType? {
-        switch lock.withLock({ owner }) {
+        let (owner, turn) = lock.withLock { (self.owner, count) }
+        switch owner {
         case let .app(copied):
             return types.first { $0 == .fileURL || $0 == .fileNames ? !copied.files.isEmpty : copied.data[$0] != nil }
         case let .other(offered):
-            return types.first { type in
+            var found = offered.links
+            for type in types {
                 switch type {
-                case .fileURL, .fileNames: return !links.files.isEmpty
-                case .url: return !links.web.isEmpty
-                default: return !DesktopClipboardFormat.offered(offered.formats, for: type).isEmpty
+                case .fileURL, .fileNames, .url:
+                    if found == nil { found = links(for: offered, turn: turn) }
+                    guard let found else { return nil }
+                    if type == .url ? !found.web.isEmpty : !found.files.isEmpty { return type }
+                default:
+                    if !DesktopClipboardFormat.offered(offered.formats, for: type).isEmpty { return type }
                 }
             }
+            return nil
         }
     }
 
@@ -233,10 +239,12 @@ public final class DesktopPasteboard: PlatformPasteboard {
 
     private func links(for offered: Offered, turn: Int) -> DesktopClipboardLinks? {
         if let links = offered.links { return links }
-        for format in DesktopClipboardFormat.links(offered.formats) {
+        let formats = DesktopClipboardFormat.links(offered.formats)
+        for format in formats {
             guard changeCount == turn else { return nil }
             guard let data = bus.read(format, limit: Self.linkLimit) else { continue }
             let links = DesktopClipboardLinks(data, format: format)
+            if links.files.isEmpty && links.web.isEmpty && format != formats.last { continue }
             return lock.withLock {
                 guard count == turn else { return nil }
                 owner = .other(Offered(formats: offered.formats, links: links))

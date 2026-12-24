@@ -1,0 +1,62 @@
+name: Verify clipboard formats and ownership on Linux
+on:
+  push:
+    branches: [checks/linux-clipboard]
+    paths: [.github/workflows/verify-clipboard.yml]
+
+permissions:
+  contents: read
+
+jobs:
+  clipboard:
+    if: github.repository == 'howdeploy/telegram-macos' && github.actor == 'howdeploy'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    env:
+      BASE: 678eaa89d08e7674ffbf65ad8c1abd24c9747137
+      TESTS: 9f5a6d885c8d36f167a097ea419eb7d8aafdd263
+      PRODUCT: f07ab8319ed25011b4533910bc19f35c4e024cb5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 10
+          persist-credentials: false
+          sparse-checkout: |
+            packages/BoundedInflate
+            packages/PlatformServices
+            tools
+      - name: Confirm that both revisions use identical tests and prepare the unmodified sources
+        run: |
+          set -euo pipefail
+          swift --version
+          git diff --exit-code "$PRODUCT" HEAD -- packages
+          git diff --exit-code "$BASE" "$TESTS" -- packages/PlatformServices/Sources
+          git diff --exit-code "$TESTS" "$PRODUCT" -- packages/PlatformServices/Tests
+          git diff --check "$BASE" "$PRODUCT"
+          git diff --stat "$BASE" "$PRODUCT"
+          mkdir -p "$RUNNER_TEMP/original"
+          git archive "$TESTS" packages/BoundedInflate packages/PlatformServices | tar -x -C "$RUNNER_TEMP/original"
+      - name: Reproduce the three regressions on the original source
+        run: |
+          set -euo pipefail
+          rc=0
+          swift test --package-path "$RUNNER_TEMP/original/packages/PlatformServices" -j 4 --filter 'DesktopPasteboardTests.test(FilesFallBackFrom|BookmarksFallBackFrom|TypeSelectionStops)' > "$RUNNER_TEMP/old" 2>&1 || rc=$?
+          tail -32 "$RUNNER_TEMP/old"
+          test "$rc" = 1
+          for test in testBookmarksFallBackFromACommentOnlyURIList testFilesFallBackFromAnEmptyURIListOnTheSameCopy testTypeSelectionStopsWhenTheCopyChangesDuringAFileRead; do
+            grep -E "Test Case .*DesktopPasteboardTests.$test.* failed" "$RUNNER_TEMP/old"
+          done
+      - name: Test the pasteboard with the same input after the fix
+        if: always() && !cancelled()
+        run: |
+          set -euo pipefail
+          swift test --package-path packages/PlatformServices -j 4 --filter DesktopPasteboardTests 2>&1 | tee "$RUNNER_TEMP/new" | tail -12
+          grep -E 'Test Case .*test(FilesFallBackFrom|BookmarksFallBackFrom|TypeSelectionStops).* passed' "$RUNNER_TEMP/new"
+      - name: Test the rest of PlatformServices, including all Linux services
+        if: always() && !cancelled()
+        run: |
+          set -euo pipefail
+          swift test --package-path packages/PlatformServices --skip-build 2>&1 | tee "$RUNNER_TEMP/package" | tail -14 || { grep -E 'error:|Fatal error|Test Case .* failed|signal [0-9]+' "$RUNNER_TEMP/package" | tail -24; exit 1; }
+      - name: Run the Linux compiler check for the package
+        if: always() && !cancelled()
+        run: python3 -B tools/lint-linux PlatformServices PlatformLinux
