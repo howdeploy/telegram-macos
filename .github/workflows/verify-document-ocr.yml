@@ -48,6 +48,7 @@ jobs:
           swift test --package-path packages/DocumentXPC --scratch-path "$RUNNER_TEMP/build" -j 4 --filter 'LinuxRecognitionTests|testTextAndQRThroughTheRecognitionHelper|testQRRecognitionThroughTheHelper' 2>&1 | tee "$RUNNER_TEMP/optional.log" | tail -65
           bin=$(swift build --package-path packages/DocumentXPC --scratch-path "$RUNNER_TEMP/build" --show-bin-path)
           for exe in DocumentRecognitionService DocumentService DocumentFastService; do
+            test -x "$bin/$exe"
             if readelf -d "$bin/$exe" | grep -i tesseract; then exit 1; fi
           done
       - name: Install distribution runtime and language models on the hosted VM
@@ -62,6 +63,11 @@ jobs:
           swift test --package-path packages/DocumentXPC --scratch-path "$RUNNER_TEMP/build" --skip-build 2>&1 | tee "$RUNNER_TEMP/tests.log" | tail -20
           grep -E 'testTextAndQRThroughTheRecognitionHelper.*passed' "$RUNNER_TEMP/tests.log"
           grep -E 'testQRRecognitionThroughTheHelper|testTheProgramsRunLockedDownWithLimits|LinuxRecognitionTests|Test Suite .DocumentProcessTests' "$RUNNER_TEMP/tests.log"
+          printf 'Passed tests in DocumentXPC: '
+          grep -cE "^Test Case '.*' passed" "$RUNNER_TEMP/tests.log"
+          printf 'Passed tests in DocumentProcessTests: '
+          grep -cE "^Test Case 'DocumentProcessTests\..*' passed" "$RUNNER_TEMP/tests.log"
+          grep -E "^Test Case '.*' skipped" "$RUNNER_TEMP/tests.log" || true
       - name: Confirm that the same request was unsupported before this change
         run: |
           set -euo pipefail
@@ -70,17 +76,25 @@ jobs:
           old=$(swift build --package-path packages/DocumentXPC --scratch-path "$RUNNER_TEMP/old" --show-bin-path)
           cd "$RUNNER_TEMP/after"
           bin=$(swift build --package-path packages/DocumentXPC --scratch-path "$RUNNER_TEMP/build" --show-bin-path)
-          cp "$bin/DocumentXPCPackageTests.xctest" "$old/"
-          "$old/DocumentXPCPackageTests.xctest" DocumentProcessTests.DocumentProcessTests/testTextAndQRThroughTheRecognitionHelper 2>&1 | tee "$RUNNER_TEMP/old.log"
+          test -x "$old/DocumentRecognitionService"
+          mv "$bin/DocumentRecognitionService" "$RUNNER_TEMP/verified-service"
+          cp "$old/DocumentRecognitionService" "$bin/DocumentRecognitionService"
+          swift test --package-path packages/DocumentXPC --scratch-path "$RUNNER_TEMP/build" --skip-build --filter testTextAndQRThroughTheRecognitionHelper 2>&1 | tee "$RUNNER_TEMP/old.log"
+          cmp "$bin/DocumentRecognitionService" "$old/DocumentRecognitionService"
+          mv "$bin/DocumentRecognitionService" "$RUNNER_TEMP/control-service"
+          mv "$RUNNER_TEMP/verified-service" "$bin/DocumentRecognitionService"
           grep -F 'Tesseract 5 or language data unavailable' "$RUNNER_TEMP/old.log"
       - name: Check Linux compilation and package boundaries
+        if: success() || failure()
         run: |
           set -euo pipefail
           cd "$RUNNER_TEMP/after"
-          python3 -B tools/lint-linux --jobs 3 DocumentXPC
-          python3 -B tools/lint-deps --ci
-          python3 -B tools/lint-platform --ci
-          python3 -B tools/lint-portable --ci
+          result=0
+          python3 -B tools/lint-linux --jobs 3 DocumentXPC || result=1
+          for tool in lint-deps lint-platform lint-portable; do
+            python3 -B "tools/$tool" --ci || result=1
+          done
+          exit "$result"
       - name: Inspect test diagnostics
         if: always()
         run: |
