@@ -19,12 +19,14 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          fetch-depth: 10
+          fetch-depth: 12
           persist-credentials: false
-          sparse-checkout: |
-            packages/BoundedInflate
-            packages/PlatformServices
-            tools
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          path: packages/Loom
+          repository: TelegramMessenger/Loom
+          ref: e534c64ecfa659e25e2a11088e6aedad03c4dfac
       - name: Confirm that both revisions use identical tests and prepare the unmodified sources
         run: |
           set -euo pipefail
@@ -34,6 +36,7 @@ jobs:
           git diff --exit-code "$TESTS" "$PRODUCT" -- packages/PlatformServices/Tests
           git diff --check "$BASE" "$PRODUCT"
           git diff --stat "$BASE" "$PRODUCT"
+          test -s packages/SwiftMath/Sources/SwiftMath/Resources/latinmodern-math.otf
           mkdir -p "$RUNNER_TEMP/original"
           git archive "$TESTS" packages/BoundedInflate packages/PlatformServices | tar -x -C "$RUNNER_TEMP/original"
       - name: Reproduce the three regressions on the original source
@@ -57,6 +60,15 @@ jobs:
         run: |
           set -euo pipefail
           swift test --package-path packages/PlatformServices --skip-build 2>&1 | tee "$RUNNER_TEMP/package" | tail -14 || { grep -E 'error:|Fatal error|Test Case .* failed|signal [0-9]+' "$RUNNER_TEMP/package" | tail -24; exit 1; }
+          grep -A1 -E "^Test Suite '(All tests|DesktopPasteboardTests)' passed" "$RUNNER_TEMP/package"
       - name: Run the Linux compiler check for the package
         if: always() && !cancelled()
         run: python3 -B tools/lint-linux PlatformServices PlatformLinux
+      - name: Check platform boundaries, skin contracts and changed source size
+        if: always() && !cancelled()
+        run: |
+          set -euo pipefail
+          for tool in lint-platform lint-skin-coverage lint-skin-branches lint-swift-size; do
+            echo "## $tool"
+            python3 -B "tools/$tool" --ci 2>&1 | tee "$RUNNER_TEMP/$tool" | tail -12
+          done
