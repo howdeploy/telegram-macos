@@ -201,6 +201,36 @@ final class DesktopPasteboardTests: XCTestCase {
         XCTAssertEqual(clipboard.reads, [uri, uri, gnome])
     }
 
+    func testFilesFallBackFromAnEmptyURIListOnTheSameCopy() {
+        let uri = "text/uri-list", gnome = "x-special/gnome-copied-files"
+        clipboard.copyElsewhere([uri: Data(), gnome: Data("copy\nfile:///tmp/a%20b\nfile:///tmp/c".utf8)])
+        XCTAssertEqual(pasteboard.availableType(from: [.url, .fileURL]), .fileURL)
+        XCTAssertEqual(pasteboard.pasteboardItems.map(\.fileURL?.path), ["/tmp/a b", "/tmp/c"])
+        XCTAssertEqual(pasteboard.filePaths, ["/tmp/a b", "/tmp/c"])
+        XCTAssertEqual(clipboard.reads, [uri, gnome])
+    }
+
+    func testBookmarksFallBackFromACommentOnlyURIList() throws {
+        let uri = "text/uri-list", mozilla = "text/x-moz-url"
+        let url = "https://telegram.org/"
+        let bookmark = try XCTUnwrap((url + "\nTitle").data(using: .utf16LittleEndian))
+        clipboard.copyElsewhere([uri: Data("# no addresses\r\n".utf8), mozilla: bookmark])
+        XCTAssertEqual(pasteboard.types, [.url])
+        XCTAssertEqual(pasteboard.string(forType: .url), url)
+        XCTAssertEqual(clipboard.reads, [uri, mozilla])
+    }
+
+    func testTypeSelectionStopsWhenTheCopyChangesDuringAFileRead() {
+        let uri = "text/uri-list"
+        clipboard.copyElsewhere([uri: Data("file:///tmp/first".utf8), "text/plain": Data("first".utf8)])
+        clipboard.duringRead = { [clipboard] in clipboard.copyElsewhere([uri: Data("https://telegram.org/".utf8)]) }
+        let types: [PlatformPasteboardType] = [.fileURL, .url, .string]
+        XCTAssertNil(pasteboard.availableType(from: types))
+        XCTAssertEqual(clipboard.reads, [uri])
+        XCTAssertEqual(pasteboard.availableType(from: types), .url)
+        XCTAssertEqual(clipboard.reads, [uri, uri])
+    }
+
     func testGnomeFilesAreReadWithoutAURIList() {
         clipboard.copyElsewhere(["x-special/gnome-copied-files": Data("cut\nfile:///tmp/one\nfile:///tmp/two\0".utf8)])
         XCTAssertEqual(pasteboard.filePaths, ["/tmp/one", "/tmp/two"])
