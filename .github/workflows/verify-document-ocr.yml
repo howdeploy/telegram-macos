@@ -1,0 +1,91 @@
+name: Check Linux DocumentXPC
+
+on:
+  push:
+    branches: [checks/document-text-recognition]
+    paths: [.github/workflows/verify-document-ocr.yml]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    if: github.repository == 'howdeploy/telegram-macos' && github.actor == 'howdeploy' && startsWith(github.event.head_commit.message, 'Verify isolated OCR for 964d3455540a')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      BASE: ea529fead153bed6c6689c96b886e4fc6e8b96ca
+      PRODUCT: 964d3455540a4cf79b0270e0633043c938f35528
+      TG_ISOLATED_PROFILE: document-ocr-check
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 12
+          persist-credentials: false
+      - name: Identify the product and prepare isolated source trees
+        run: |
+          set -euo pipefail
+          swift --version
+          uname -srmo
+          git show -s --format='%H %s' "$BASE" "$PRODUCT"
+          git merge-base --is-ancestor "$BASE" "$PRODUCT"
+          git diff --check "$BASE" "$PRODUCT"
+          git diff --stat "$BASE" "$PRODUCT"
+          test "$(git diff --name-only "$PRODUCT" HEAD)" = .github/workflows/verify-document-ocr.yml
+          git update-ref refs/remotes/origin/loom "$BASE"
+          git worktree add --quiet --detach "$RUNNER_TEMP/before" "$BASE"
+          git worktree add --quiet --detach "$RUNNER_TEMP/after" "$PRODUCT"
+          for tree in before after; do
+            git -C "$RUNNER_TEMP/$tree" -c url.https://github.com/.insteadOf=git@github.com: submodule update --init --depth 1 -- packages/Loom tools/agent-harness
+            git -C "$RUNNER_TEMP/$tree" submodule status -- packages/Loom tools/agent-harness
+          done
+      - name: Compile the candidate without Tesseract headers and check the optional path
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/after"
+          native=packages/DocumentXPC/Sources/CLinuxOCR
+          clang -std=gnu11 -Wall -Wextra -Werror -I "$native/include" -fsyntax-only "$native/CLinuxOCR.c"
+          swift test --package-path packages/DocumentXPC --scratch-path "$RUNNER_TEMP/build" -j 4 --filter 'LinuxRecognitionTests|testTextAndQRThroughTheRecognitionHelper|testQRRecognitionThroughTheHelper' 2>&1 | tee "$RUNNER_TEMP/optional.log" | tail -65
+          bin=$(swift build --package-path packages/DocumentXPC --scratch-path "$RUNNER_TEMP/build" --show-bin-path)
+          for exe in DocumentRecognitionService DocumentService DocumentFastService; do
+            if readelf -d "$bin/$exe" | grep -i tesseract; then exit 1; fi
+          done
+      - name: Install distribution runtime and language models on the hosted VM
+        run: |
+          sudo apt-get -o Acquire::Retries=3 update -qq
+          sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends libtesseract5 tesseract-ocr-eng tesseract-ocr-rus
+          dpkg-query -W libtesseract5 tesseract-ocr-eng tesseract-ocr-rus
+      - name: Run the full suite with the real helpers and require the OCR test to pass
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/after"
+          swift test --package-path packages/DocumentXPC --scratch-path "$RUNNER_TEMP/build" --skip-build 2>&1 | tee "$RUNNER_TEMP/tests.log" | tail -20
+          grep -E 'testTextAndQRThroughTheRecognitionHelper.*passed' "$RUNNER_TEMP/tests.log"
+          grep -E 'testQRRecognitionThroughTheHelper|testTheProgramsRunLockedDownWithLimits|LinuxRecognitionTests|Test Suite .DocumentProcessTests' "$RUNNER_TEMP/tests.log"
+      - name: Confirm that the same request was unsupported before this change
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/before"
+          swift build --package-path packages/DocumentXPC --scratch-path "$RUNNER_TEMP/old" --product DocumentRecognitionService -j 4 2>&1 | tail -20
+          old=$(swift build --package-path packages/DocumentXPC --scratch-path "$RUNNER_TEMP/old" --show-bin-path)
+          cd "$RUNNER_TEMP/after"
+          bin=$(swift build --package-path packages/DocumentXPC --scratch-path "$RUNNER_TEMP/build" --show-bin-path)
+          cp "$bin/DocumentXPCPackageTests.xctest" "$old/"
+          "$old/DocumentXPCPackageTests.xctest" DocumentProcessTests.DocumentProcessTests/testTextAndQRThroughTheRecognitionHelper 2>&1 | tee "$RUNNER_TEMP/old.log"
+          grep -F 'Tesseract 5 or language data unavailable' "$RUNNER_TEMP/old.log"
+      - name: Check Linux compilation and package boundaries
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/after"
+          python3 -B tools/lint-linux --jobs 3 DocumentXPC
+          python3 -B tools/lint-deps --ci
+          python3 -B tools/lint-platform --ci
+          python3 -B tools/lint-portable --ci
+      - name: Inspect test diagnostics
+        if: always()
+        run: |
+          for f in "$RUNNER_TEMP/optional.log" "$RUNNER_TEMP/tests.log"; do
+            if test -f "$f"; then
+              grep -E 'error:|failed|skipped|testTextAndQRThroughTheRecognitionHelper|Test Suite .All tests' "$f" | tail -65 || true
+            fi
+          done
