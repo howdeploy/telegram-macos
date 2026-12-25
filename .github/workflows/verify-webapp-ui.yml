@@ -1,4 +1,4 @@
-name: Check the WebAppUI build without the Telegram engine and compare lints
+name: Build and test the WebAppUI product with the public Telegram engine
 on:
   push:
     branches: [checks/linux-webapp]
@@ -32,7 +32,7 @@ jobs:
         if: always() && !cancelled()
         env:
           BASE: 6785bc5d28af9c334a9ee4e4996845de4bc5cea5
-          PRODUCT: 466ac32314a45c9c26c7b8e90192e02cd238ffb4
+          PRODUCT: b2c06bfaeb21c94cf8a9cd0c4bdf8a64fe78370c
         run: |
           set -euo pipefail
           git worktree add --detach "$RUNNER_TEMP/base" "$BASE"
@@ -46,4 +46,95 @@ jobs:
               if [[ "$variant" = base ]]; then previous=$rc; else test "$rc" -le "$previous"; fi
             done
             diff -u "$RUNNER_TEMP/$tool-base" "$RUNNER_TEMP/$tool-head" | head -55 || true
+          done
+
+  whole:
+    if: github.repository == 'howdeploy/telegram-macos' && github.actor == 'howdeploy'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 140
+    env:
+      BASE: 6785bc5d28af9c334a9ee4e4996845de4bc5cea5
+      PRODUCT: b2c06bfaeb21c94cf8a9cd0c4bdf8a64fe78370c
+      IOS: d97259c9d03100d284a1a1fe1da3428795872cfc
+      TELEGRAM_ENGINE: ${{ github.workspace }}/.build/public-engine
+      CARGO_TERM_COLOR: never
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 15
+          persist-credentials: false
+      - name: Verify the tree and install ALSA development files
+        run: |
+          set -euo pipefail
+          swift --version
+          rustc --version
+          git diff --exit-code "$PRODUCT" HEAD -- packages tools
+          git diff --check "$BASE" "$PRODUCT"
+          git ls-tree HEAD packages/Loom
+          df -h .
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libasound2-dev libssl-dev libzstd-dev
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: TelegramMessenger/Loom
+          path: packages/Loom
+          ref: e534c64ecfa659e25e2a11088e6aedad03c4dfac
+          persist-credentials: false
+      - name: Stage the unmodified public engine and its bindings
+        run: |
+          set -euo pipefail
+          test "$(git -C packages/Loom rev-parse HEAD)" = "$(git rev-parse HEAD:packages/Loom)"
+          git clone --quiet --filter=blob:none --single-branch --branch loom-macos-pin --no-checkout https://github.com/TelegramMessenger/Telegram-iOS.git submodules/telegram-ios
+          (
+            cd submodules/telegram-ios
+            git sparse-checkout set --cone --skip-checks build-system/SwiftTL build-system/lean third-party/lean-runtime third-party/mtproto-engine submodules/{SSignalKit,ManagedFile,Utils/RangeSet,Emoji,MediaPreuploadRegistry,SimBindRules,TelegramUI/Components/RichTextEditor,TelegramCore,Postbox,MTProtoRustEngine,sqlcipher,WebProxyTransport,TelegramApi}
+            git checkout --detach "$IOS"
+            git submodule update --init -- third-party/mtproto-engine
+            git rev-parse HEAD
+            git -C third-party/mtproto-engine rev-parse HEAD
+          )
+          python3 -B tools/engine/stage.py "$TELEGRAM_ENGINE"
+          df -h .
+      - name: Compare package graphs with a staged engine
+        run: |
+          set -euo pipefail
+          for revision in "$BASE" "$PRODUCT"; do
+            git switch --detach "$revision"
+            swift package --package-path packages/WebAppUI dump-package > "$RUNNER_TEMP/$revision.json"
+            jq '{products:[.products[].name],ui:(.targets[]|select(.name == "WebAppUI")|{path,pluginUsages}),tests:[.targets[]|select(.type=="test")|.name]}' "$RUNNER_TEMP/$revision.json"
+          done
+          jq -e 'any(.products[]; .name == "WebAppUI") | not' "$RUNNER_TEMP/$BASE.json"
+          jq -e 'any(.products[]; .name == "WebAppUI") and any(.targets[]; .name == "WebAppUI" and .path == "Sources/WebAppUI") and any(.targets[]; .name == "WebAppUITests")' "$RUNNER_TEMP/$PRODUCT.json"
+      - name: Build every target through the official package list
+        run: |
+          set -euo pipefail
+          python3 -B tools/test-linux-packages --base "$BASE" WebAppUI 2>&1 | tee "$RUNNER_TEMP/build.log" | tail -20
+          df -h .
+      - name: Link the release native library
+        run: |
+          set -euo pipefail
+          cd "$TELEGRAM_ENGINE"
+          cargo build --release --manifest-path native/Cargo.toml 2>&1 | tee "$RUNNER_TEMP/native.log" | tail -15
+          df -h .
+      - name: Run all WebAppUI package tests
+        run: |
+          set -euo pipefail
+          swift test --package-path packages/WebAppUI --scratch-path .build/linux-packages/WebAppUI 2>&1 | tee "$RUNNER_TEMP/tests.log" | tail -28
+          grep -E "^Test Suite '.+ passed|Executed [0-9]+ tests" "$RUNNER_TEMP/tests.log" | tail -56
+          for suite in BrowserPageFindTests BrowserTabDataTests WebAppSecurityTests WebAppLoomScreensTests BrowserCloseTabKeyTests WebAppMediaDataTests; do
+            grep -q "Test Suite '$suite' passed" "$RUNNER_TEMP/tests.log"
+          done
+      - name: Check all recorded modules
+        run: |
+          set -euo pipefail
+          python3 -B tools/lint-linux --engine "$TELEGRAM_ENGINE" WebAppUI 2>&1 | tee "$RUNNER_TEMP/modules.log" | tail -14
+      - name: Show compiler and test diagnostics
+        if: always() && !cancelled()
+        run: |
+          df -h .
+          for file in "$RUNNER_TEMP"/{build,native,tests,modules}.log; do
+            if [[ -f "$file" ]]; then
+              echo "$file"
+              grep -E 'error:|Fatal error|failed|warning: .+WebAppUI' "$file" | awk '!seen[$0]++' | head -55 | cut -c1-350 || true
+            fi
           done
