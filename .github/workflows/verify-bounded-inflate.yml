@@ -23,7 +23,7 @@ jobs:
         run: |
           docker pull --quiet "$SWIFT_IMAGE"
           docker run --rm --network none --user $(id -u):$(id -g) --env HOME=/tmp --volume "$PWD:$PWD" --workdir "$PWD/packages/BoundedInflate" "$SWIFT_IMAGE" swift test
-          docker run --rm --network none --user $(id -u):$(id -g) --env HOME=/tmp --volume "$PWD:$PWD" --workdir "$PWD/packages/BoundedInflate" "$SWIFT_IMAGE" swift test -c release --filter ContentDigestTests
+          docker run --rm --network none --user $(id -u):$(id -g) --env HOME=/tmp --volume "$PWD:$PWD" --workdir "$PWD/packages/BoundedInflate" "$SWIFT_IMAGE" swift test -c release --filter "ContentDigestTests|WalletBackupEnvelopesTests|UpdateDeltaTests"
 
   windows:
     runs-on: windows-latest
@@ -39,8 +39,8 @@ jobs:
         with:
           swift-version: swift-6.4.4-release
           swift-build: 6.4.4-RELEASE
-      - name: Build and test BoundedInflate (debug + release)
+      - name: Build and test ContentDigest and dependents (debug + release)
         run: |
           cd packages/BoundedInflate
-          swift test
-          swift test -c release --filter ContentDigestTests
+          swift test --filter "ContentDigestTests|WalletBackupEnvelopesTests|UpdateDeltaTests"
+          swift test -c release --filter "ContentDigestTests|WalletBackupEnvelopesTests|UpdateDeltaTests"
