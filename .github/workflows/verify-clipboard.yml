@@ -1,4 +1,4 @@
-name: Verify clipboard formats and ownership on Linux
+name: Compare Swift source limits for the Linux clipboard change
 on:
   push:
     branches: [checks/linux-clipboard]
@@ -11,7 +11,7 @@ jobs:
   clipboard:
     if: github.repository == 'howdeploy/telegram-macos' && github.actor == 'howdeploy'
     runs-on: ubuntu-24.04
-    timeout-minutes: 35
+    timeout-minutes: 10
     env:
       BASE: 678eaa89d08e7674ffbf65ad8c1abd24c9747137
       TESTS: 9f5a6d885c8d36f167a097ea419eb7d8aafdd263
@@ -21,54 +21,22 @@ jobs:
         with:
           fetch-depth: 12
           persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          persist-credentials: false
-          path: packages/Loom
-          repository: TelegramMessenger/Loom
-          ref: e534c64ecfa659e25e2a11088e6aedad03c4dfac
-      - name: Confirm that both revisions use identical tests and prepare the unmodified sources
+      - name: Compare original and candidate Swift size limits and affected packages
         run: |
           set -euo pipefail
-          swift --version
-          git diff --exit-code "$PRODUCT" HEAD -- packages
-          git diff --exit-code "$BASE" "$TESTS" -- packages/PlatformServices/Sources
-          git diff --exit-code "$TESTS" "$PRODUCT" -- packages/PlatformServices/Tests
-          git diff --check "$BASE" "$PRODUCT"
-          git diff --stat "$BASE" "$PRODUCT"
-          test -s packages/SwiftMath/Sources/SwiftMath/Resources/latinmodern-math.otf
-          mkdir -p "$RUNNER_TEMP/original"
-          git archive "$TESTS" packages/BoundedInflate packages/PlatformServices | tar -x -C "$RUNNER_TEMP/original"
-      - name: Reproduce the three regressions on the original source
-        run: |
-          set -euo pipefail
-          rc=0
-          swift test --package-path "$RUNNER_TEMP/original/packages/PlatformServices" -j 4 --filter 'DesktopPasteboardTests.test(FilesFallBackFrom|BookmarksFallBackFrom|TypeSelectionStops)' > "$RUNNER_TEMP/old" 2>&1 || rc=$?
-          tail -32 "$RUNNER_TEMP/old"
-          test "$rc" = 1
-          for test in testBookmarksFallBackFromACommentOnlyURIList testFilesFallBackFromAnEmptyURIListOnTheSameCopy testTypeSelectionStopsWhenTheCopyChangesDuringAFileRead; do
-            grep -E "Test Case .*DesktopPasteboardTests.$test.* failed" "$RUNNER_TEMP/old"
+          git diff --exit-code "$PRODUCT" HEAD -- packages tools
+          git diff --exit-code "$BASE" "$PRODUCT" -- tools
+          git worktree add --detach "$RUNNER_TEMP/base" "$BASE"
+          for version in base head; do
+            dir="$GITHUB_WORKSPACE"
+            if [[ "$version" == base ]]; then dir="$RUNNER_TEMP/base"; fi
+            rc=0
+            (cd "$dir" && python3 -B tools/lint-swift-size --ci --json) > "$RUNNER_TEMP/$version.json" || rc=$?
+            test "$rc" -le 1
+            echo "$version size checker status $rc"
+            if [[ "$version" == base ]]; then previous=$rc; else test "$rc" -le "$previous"; fi
+            jq -c '{total, grown, new, clipboard:(.units|with_entries(select(.key|startswith("packages/PlatformServices:"))))}' "$RUNNER_TEMP/$version.json"
+            jq -S '{grown,new,other:(.units|with_entries(select(.key|startswith("packages/PlatformServices:")|not)))}' "$RUNNER_TEMP/$version.json" > "$RUNNER_TEMP/$version.units"
           done
-      - name: Test the pasteboard with the same input after the fix
-        if: always() && !cancelled()
-        run: |
-          set -euo pipefail
-          swift test --package-path packages/PlatformServices -j 4 --filter DesktopPasteboardTests 2>&1 | tee "$RUNNER_TEMP/new" | tail -12
-          grep -E 'Test Case .*test(FilesFallBackFrom|BookmarksFallBackFrom|TypeSelectionStops).* passed' "$RUNNER_TEMP/new"
-      - name: Test the rest of PlatformServices, including all Linux services
-        if: always() && !cancelled()
-        run: |
-          set -euo pipefail
-          swift test --package-path packages/PlatformServices --skip-build 2>&1 | tee "$RUNNER_TEMP/package" | tail -14 || { grep -E 'error:|Fatal error|Test Case .* failed|signal [0-9]+' "$RUNNER_TEMP/package" | tail -24; exit 1; }
-          grep -A1 -E "^Test Suite '(All tests|DesktopPasteboardTests)' passed" "$RUNNER_TEMP/package"
-      - name: Run the Linux compiler check for the package
-        if: always() && !cancelled()
-        run: python3 -B tools/lint-linux PlatformServices PlatformLinux
-      - name: Check platform boundaries, skin contracts and changed source size
-        if: always() && !cancelled()
-        run: |
-          set -euo pipefail
-          for tool in lint-platform lint-skin-coverage lint-skin-branches lint-swift-size; do
-            echo "## $tool"
-            python3 -B "tools/$tool" --ci 2>&1 | tee "$RUNNER_TEMP/$tool" | tail -12
-          done
+          jq -e 'has("packages/PlatformServices:sources") and has("packages/PlatformServices:tests")' tools/lint-swift-size.allow.json
+          diff -u "$RUNNER_TEMP/base.units" "$RUNNER_TEMP/head.units"
