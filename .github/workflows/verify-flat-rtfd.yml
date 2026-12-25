@@ -1,0 +1,104 @@
+name: Verify flat RTFD previews on Ubuntu and Windows
+
+on:
+  push:
+    branches: [checks/flat-rtfd]
+    paths: [.github/workflows/verify-flat-rtfd.yml]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    if: github.repository == 'howdeploy/telegram-macos' && github.actor == 'howdeploy'
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-latest]
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    env:
+      BASE: 48225da79cf6d6609fe0db953e96864fcd423dcb
+      TESTS: b23d5fee89125cdd4f7c304aba61dbce3952d9e7
+      PRODUCT: da7e9cc999a78ce190a2378af3dd8915249c14be
+    steps:
+      - name: Enable the repository's long Windows paths in this runner
+        if: runner.os == 'Windows'
+        run: git config --global core.longpaths true
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 10
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: TelegramMessenger/Loom
+          path: packages/Loom
+          ref: 2f937cd393fc6c60fe5b44897e75e08e717b80ac
+          persist-credentials: false
+      - uses: compnerd/gha-setup-swift@57fe462cd3c7b05ae8fcff79b00719312e305257
+        if: runner.os == 'Windows'
+        with:
+          swift-version: swift-6.4.4-release
+          swift-build: 6.4.4-RELEASE
+      - name: Confirm the source and tests
+        run: |
+          set -euo pipefail
+          swift --version
+          git diff --exit-code "$PRODUCT" HEAD -- packages tools
+          git diff --exit-code "$PRODUCT" "$TESTS" -- packages/DocumentXPC/Tests
+          git diff --exit-code "$TESTS" "$BASE" -- packages/DocumentXPC/Sources
+          git diff --check "$BASE" "$PRODUCT"
+      - name: Reproduce the missing preview in the old helper with the same tests
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          tree="$RUNNER_TEMP/unchanged"
+          git worktree add --detach "$tree" "$TESTS"
+          cp -a packages/Loom/. "$tree/packages/Loom/"
+          cd "$tree"
+          filter='testFlatRTFDImportsOnlyTheSanitizedTextMember|testTheRichTextFilePreviewGetsItsTextFromTheProgram|testMalformedFlatRTFDIsRejectedWithoutReplacingTheHelper'
+          if swift test --package-path packages/DocumentXPC -j 4 --filter "$filter" 2>&1 | tee "$RUNNER_TEMP/unchanged-tests" | tail -36; then
+            echo "Baseline unexpectedly passed"
+            exit 1
+          fi
+          grep -F 'No preview' "$RUNNER_TEMP/unchanged-tests"
+          grep -E 'Test Case .*testTheRichTextFilePreviewGetsItsTextFromTheProgram.* failed' "$RUNNER_TEMP/unchanged-tests"
+      - name: Run the full Linux package and its three separate helper programs
+        if: always() && !cancelled() && runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          log="$RUNNER_TEMP/new-tests"
+          swift test --package-path packages/DocumentXPC -j 4 2>&1 | tee "$log" | tail -25 || { grep -E 'error:|Fatal error|Test Case .* failed|signal [0-9]+' "$log" | tail -40; exit 1; }
+          grep -E 'Test Case .*test(FlatRTFD|TheRichTextFilePreview|MalformedFlatRTFD|RequestsWithoutADecoder).* passed' "$log"
+          grep -A1 -E "^Test Suite '(All tests|DocumentImporterTests|DocumentProcessTests)' passed" "$log"
+      - name: Run Windows parser and isolated process suites
+        if: runner.os == 'Windows'
+        run: python -B tools/test-linux-parsers DocumentImportCoreTests DocumentProcessTests DocumentTextCoreTests
+      - name: Check platform boundaries, portability, skins and Linux compilation
+        if: always() && !cancelled() && runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          for tool in lint-platform lint-portable lint-platform-gates lint-skin-coverage lint-skin-branches; do
+            python3 -B "tools/$tool" --ci | tail -6
+          done
+          python3 -B tools/lint-linux DocumentXPC
+      - name: Compare Swift size violations with those on the pinned base
+        if: always() && !cancelled() && runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          git worktree add --detach "$RUNNER_TEMP/base" "$BASE"
+          git worktree add --detach "$RUNNER_TEMP/head" "$PRODUCT"
+          for variant in base head; do
+            dir="$RUNNER_TEMP/$variant"
+            rc=0
+            (cd "$dir" && python3 -B tools/lint-swift-size --ci --json) > "$RUNNER_TEMP/$variant.json" || rc=$?
+            test "$rc" -le 1
+            echo "$variant size checker status $rc"
+            if [[ "$variant" = base ]]; then previous=$rc; else test "$rc" -le "$previous"; fi
+            jq -c '{total, grown, new, document:(.units|with_entries(select(.key|startswith("packages/DocumentXPC:"))))}' "$RUNNER_TEMP/$variant.json"
+            jq -S '{grown,new}' "$RUNNER_TEMP/$variant.json" > "$RUNNER_TEMP/$variant.units"
+          done
+          diff -u "$RUNNER_TEMP/base.units" "$RUNNER_TEMP/head.units"
